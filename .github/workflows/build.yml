@@ -1,0 +1,574 @@
+name: Build LinkLock APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Write settings.gradle
+        run: |
+          mkdir -p "$(dirname settings.gradle)"
+          cat > settings.gradle <<'LINKLOCK_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "LinkLock"
+          include ':app'
+          LINKLOCK_EOF
+      - name: Write build.gradle
+        run: |
+          mkdir -p "$(dirname app/build.gradle)"
+          cat > app/build.gradle <<'LINKLOCK_EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+
+          android {
+              namespace 'ir.linklock.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'ir.linklock.app'
+                  minSdk 24
+                  targetSdk 33
+                  versionCode 1
+                  versionName '1.0'
+              }
+              signingConfigs {
+                  debug {
+                      def ks = rootProject.file('debug.keystore')
+                      if (ks.exists()) {
+                          storeFile ks
+                          storePassword 'android'
+                          keyAlias 'androiddebugkey'
+                          keyPassword 'android'
+                      }
+                  }
+              }
+              buildTypes { debug { debuggable false } }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          LINKLOCK_EOF
+      - name: Write AndroidManifest.xml
+        run: |
+          mkdir -p "$(dirname app/src/main/AndroidManifest.xml)"
+          cat > app/src/main/AndroidManifest.xml <<'LINKLOCK_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:label="قفل لینک"
+                  android:icon="@android:drawable/ic_lock_lock"
+                  android:allowBackup="false"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".DnsVpnService"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_VPN_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.net.VpnService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          LINKLOCK_EOF
+      - name: Write Store.java
+        run: |
+          mkdir -p "$(dirname app/src/main/java/ir/linklock/app/Store.java)"
+          cat > app/src/main/java/ir/linklock/app/Store.java <<'LINKLOCK_EOF'
+          package ir.linklock.app;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+
+          import java.net.IDN;
+          import java.util.Arrays;
+          import java.util.HashSet;
+          import java.util.Locale;
+          import java.util.Set;
+
+
+          /** The append-only block list. There is deliberately no remove method. */
+          final class Store {
+              private static final Set<String> SHARED = new HashSet<>(Arrays.asList(
+                      "github.io", "blogspot.com", "wordpress.com", "web.app", "firebaseapp.com",
+                      "netlify.app", "vercel.app", "pages.dev", "workers.dev", "herokuapp.com"));
+              private static final Set<String> SECOND = new HashSet<>(Arrays.asList(
+                      "co", "com", "net", "org", "ac", "gov", "edu", "sch", "id", "or", "ne"));
+
+              private final SharedPreferences p;
+
+              Store(Context c) { p = c.getSharedPreferences("linklock", Context.MODE_PRIVATE); }
+
+              Set<String> domains() { return new HashSet<>(p.getStringSet("domains", new HashSet<>())); }
+
+              void add(String domain) {
+                  Set<String> all = domains();
+                  all.add(domain);
+                  p.edit().putStringSet("domains", all).commit();
+              }
+
+              boolean isBlocked(String name) {
+                  Set<String> all = p.getStringSet("domains", new HashSet<>());
+                  String n = name.toLowerCase(Locale.ROOT);
+                  // Firefox turns its own DoH off when this canary does not resolve.
+                  if (n.equals("use-application-dns.net")) return true;
+                  while (true) {
+                      if (all.contains(n)) return true;
+                      int dot = n.indexOf('.');
+                      if (dot < 0) return false;
+                      n = n.substring(dot + 1);
+                  }
+              }
+
+              /** Turns any link into the domain to block, or null if it is not a usable domain. */
+              static String toDomain(String input) {
+                  try {
+                      String s = input.trim().toLowerCase(Locale.ROOT);
+                      int i = s.indexOf("://");
+                      if (i >= 0) s = s.substring(i + 3);
+                      s = s.split("[/?#\\\\]", 2)[0];
+                      s = s.substring(s.lastIndexOf('@') + 1).split(":", 2)[0];
+                      s = IDN.toASCII(s.replace("*.", "")).toLowerCase(Locale.ROOT);
+                      while (s.endsWith(".")) s = s.substring(0, s.length() - 1);
+                      if (!s.matches("([a-z0-9_-]{1,63}\\.)+([a-z]{2,63}|xn--[a-z0-9-]+)")) return null;
+                      String[] l = s.split("\\.");
+                      int n = l.length;
+                      String two = l[n - 2] + "." + l[n - 1];
+                      boolean suffix = SHARED.contains(two) || (l[n - 1].length() == 2 && SECOND.contains(l[n - 2]));
+                      int keep = suffix ? 3 : 2;
+                      if (n < keep) return null;
+                      return android.text.TextUtils.join(".", Arrays.copyOfRange(l, n - keep, n));
+                  } catch (IllegalArgumentException e) {
+                      return null;
+                  }
+              }
+          }
+          LINKLOCK_EOF
+      - name: Write DnsVpnService.java
+        run: |
+          mkdir -p "$(dirname app/src/main/java/ir/linklock/app/DnsVpnService.java)"
+          cat > app/src/main/java/ir/linklock/app/DnsVpnService.java <<'LINKLOCK_EOF'
+          package ir.linklock.app;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.content.Intent;
+          import android.net.ConnectivityManager;
+          import android.net.LinkProperties;
+          import android.net.Network;
+          import android.net.NetworkCapabilities;
+          import android.net.VpnService;
+          import android.os.Build;
+          import android.os.ParcelFileDescriptor;
+          import android.system.OsConstants;
+
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.net.DatagramPacket;
+          import java.net.DatagramSocket;
+          import java.net.InetAddress;
+          import java.util.Arrays;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+
+          /** Only the fake DNS address is routed into the tunnel; all other traffic bypasses it. */
+          public class DnsVpnService extends VpnService {
+              static volatile boolean running;
+              private ParcelFileDescriptor tun;
+              private final ExecutorService pool = Executors.newFixedThreadPool(16);
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  startForeground(1, notification());
+                  if (tun != null) return START_STICKY;
+                  try {
+                      Builder b = new Builder()
+                              .setSession("قفل لینک")
+                              .addAddress("10.111.0.1", 32)
+                              .addDnsServer("10.111.0.2")
+                              .addRoute("10.111.0.2", 32)
+                              .allowFamily(OsConstants.AF_INET6)
+                              .setMtu(8192)
+                              .setBlocking(true);
+                      if (Build.VERSION.SDK_INT >= 29) b.setMetered(false);
+                      tun = b.establish();
+                  } catch (Exception e) {
+                      tun = null;
+                  }
+                  if (tun == null) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  running = true;
+                  final ParcelFileDescriptor fd = tun;
+                  new Thread(new Runnable() { @Override public void run() { readLoop(fd); } }).start();
+                  return START_STICKY;
+              }
+
+              private Notification notification() {
+                  Notification.Builder n;
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      getSystemService(NotificationManager.class).createNotificationChannel(
+                              new NotificationChannel("vpn", "قفل لینک", NotificationManager.IMPORTANCE_LOW));
+                      n = new Notification.Builder(this, "vpn");
+                  } else {
+                      n = new Notification.Builder(this);
+                  }
+                  return n.setContentTitle("قفل لینک فعال است")
+                          .setSmallIcon(android.R.drawable.ic_lock_lock).setOngoing(true).build();
+              }
+
+              private void readLoop(ParcelFileDescriptor fd) {
+                  Store store = new Store(this);
+                  byte[] buf = new byte[8192];
+                  try (FileInputStream in = new FileInputStream(fd.getFileDescriptor());
+                       FileOutputStream out = new FileOutputStream(fd.getFileDescriptor())) {
+                      while (running) {
+                          int n = in.read(buf);
+                          if (n < 0) break;
+                          if (n < 28 || (buf[0] >> 4) != 4 || buf[9] != 17) continue;
+                          int ip = (buf[0] & 15) * 4;
+                          if (ip < 20 || n < ip + 8 + 12 || u16(buf, ip + 2) != 53) continue;
+                          byte[] packet = Arrays.copyOf(buf, n);
+                          byte[] query = Arrays.copyOfRange(buf, ip + 8, n);
+                          int end = questionEnd(query);
+                          if (end < 0) continue;
+                          if (store.isBlocked(name(query))) {
+                              write(out, packet, ip, nxdomain(query, end));
+                          } else {
+                              pool.execute(new Runnable() { @Override public void run() { forward(out, packet, ip, query); } });
+                          }
+                      }
+                  } catch (IOException ignored) {
+                      // The tunnel was closed.
+                  }
+              }
+
+              private static int u16(byte[] b, int i) { return ((b[i] & 255) << 8) | (b[i + 1] & 255); }
+
+              private static void put16(byte[] b, int i, int v) {
+                  b[i] = (byte) (v >> 8);
+                  b[i + 1] = (byte) v;
+              }
+
+              private static int questionEnd(byte[] q) {
+                  if (u16(q, 4) != 1) return -1;
+                  int i = 12;
+                  while (i < q.length && q[i] != 0) {
+                      int len = q[i] & 255;
+                      if (len > 63) return -1;
+                      i += len + 1;
+                  }
+                  return i + 5 <= q.length ? i + 5 : -1;
+              }
+
+              private static String name(byte[] q) {
+                  StringBuilder s = new StringBuilder();
+                  for (int i = 12; q[i] != 0; i += (q[i] & 255) + 1) {
+                      if (s.length() > 0) s.append('.');
+                      for (int j = 1; j <= (q[i] & 255); j++) s.append((char) (q[i + j] & 255));
+                  }
+                  return s.toString();
+              }
+
+              private static byte[] nxdomain(byte[] query, int end) {
+                  byte[] r = Arrays.copyOf(query, end);
+                  r[2] = (byte) ((r[2] & 0x79) | 0x80);
+                  r[3] = (byte) 0x83;
+                  put16(r, 6, 0);
+                  put16(r, 8, 0);
+                  put16(r, 10, 0);
+                  return r;
+              }
+
+              private void forward(FileOutputStream out, byte[] packet, int ip, byte[] query) {
+                  try (DatagramSocket socket = new DatagramSocket()) {
+                      protect(socket);
+                      socket.setSoTimeout(5000);
+                      socket.connect(upstream(), 53);
+                      socket.send(new DatagramPacket(query, query.length));
+                      byte[] buf = new byte[4096];
+                      DatagramPacket reply = new DatagramPacket(buf, buf.length);
+                      socket.receive(reply);
+                      write(out, packet, ip, Arrays.copyOf(buf, reply.getLength()));
+                  } catch (Exception ignored) {
+                      // The client retries on its own.
+                  }
+              }
+
+              /** DNS server of the real network, with a public fallback. */
+              private InetAddress upstream() throws IOException {
+                  ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+                  Network active = cm.getActiveNetwork();
+                  Network[] all = cm.getAllNetworks();
+                  for (int pass = 0; pass < 2; pass++) {
+                      for (Network net : all) {
+                          if (pass == 0 && !net.equals(active)) continue;
+                          NetworkCapabilities c = cm.getNetworkCapabilities(net);
+                          LinkProperties l = cm.getLinkProperties(net);
+                          if (c == null || l == null || c.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                                  || !c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue;
+                          for (InetAddress a : l.getDnsServers()) {
+                              if (!a.isLinkLocalAddress()) return a;
+                          }
+                      }
+                  }
+                  return InetAddress.getByName("8.8.8.8");
+              }
+
+              /** Wraps a DNS answer in IPv4/UDP headers with the query's addresses swapped. */
+              private void write(FileOutputStream out, byte[] query, int ip, byte[] dns) {
+                  byte[] r = new byte[28 + dns.length];
+                  r[0] = 0x45;
+                  put16(r, 2, r.length);
+                  r[8] = 64;
+                  r[9] = 17;
+                  System.arraycopy(query, 16, r, 12, 4);
+                  System.arraycopy(query, 12, r, 16, 4);
+                  int sum = 0;
+                  for (int i = 0; i < 20; i += 2) sum += u16(r, i);
+                  while ((sum >> 16) != 0) sum = (sum & 0xffff) + (sum >> 16);
+                  put16(r, 10, ~sum);
+                  put16(r, 20, 53);
+                  put16(r, 22, u16(query, ip));
+                  put16(r, 24, 8 + dns.length);
+                  System.arraycopy(dns, 0, r, 28, dns.length);
+                  synchronized (this) {
+                      try {
+                          out.write(r);
+                      } catch (IOException ignored) {
+                      }
+                  }
+              }
+
+              private void close() {
+                  running = false;
+                  if (tun != null) {
+                      try {
+                          tun.close();
+                      } catch (IOException ignored) {
+                      }
+                      tun = null;
+                  }
+              }
+
+              @Override
+              public void onRevoke() {
+                  close();
+                  stopSelf();
+              }
+
+              @Override
+              public void onDestroy() {
+                  close();
+                  pool.shutdownNow();
+                  super.onDestroy();
+              }
+          }
+          LINKLOCK_EOF
+      - name: Write MainActivity.java
+        run: |
+          mkdir -p "$(dirname app/src/main/java/ir/linklock/app/MainActivity.java)"
+          cat > app/src/main/java/ir/linklock/app/MainActivity.java <<'LINKLOCK_EOF'
+          package ir.linklock.app;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.Intent;
+          import android.net.VpnService;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.text.InputType;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import java.security.SecureRandom;
+          import java.util.TreeSet;
+
+          public class MainActivity extends Activity {
+              private Store store;
+              private LinearLayout root;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                  store = new Store(this);
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 2);
+                  }
+                  showMain();
+              }
+
+              private void screen(String title) {
+                  root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+                  int pad = (int) (20 * getResources().getDisplayMetrics().density);
+                  root.setPadding(pad, pad, pad, pad);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setFitsSystemWindows(true);
+                  scroll.addView(root);
+                  setContentView(scroll);
+                  text(title, 24);
+              }
+
+              private TextView text(String s, int size) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(size);
+                  t.setTextDirection(View.TEXT_DIRECTION_RTL);
+                  t.setPadding(0, 12, 0, 12);
+                  root.addView(t, new LinearLayout.LayoutParams(-1, -2));
+                  return t;
+              }
+
+              private void button(String label, Runnable action) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { action.run(); } });
+                  root.addView(b, new LinearLayout.LayoutParams(-1, -2));
+              }
+
+              private EditText field(String hint, int type) {
+                  EditText e = new EditText(this);
+                  e.setHint(hint);
+                  e.setInputType(type);
+                  e.setTextDirection(View.TEXT_DIRECTION_LTR);
+                  e.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+                  root.addView(e, new LinearLayout.LayoutParams(-1, -2));
+                  return e;
+              }
+
+              private EditText passwordField(String hint) {
+                  return field(hint, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+              }
+
+              /** Persian and Arabic digits are treated as ASCII digits. */
+              private static String digits(EditText e) {
+                  StringBuilder s = new StringBuilder();
+                  for (char c : e.getText().toString().toCharArray()) {
+                      s.append(Character.isDigit(c) ? (char) ('0' + Character.digit(c, 10)) : c);
+                  }
+                  return s.toString();
+              }
+
+              private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
+
+              /** The password is created and then thrown away: nothing in the app can unblock a domain. */
+              private void showPasswordChoice(String domain) {
+                  screen("ساخت رمز قفل");
+                  text("\u2066" + domain + "\u2069", 18);
+                  text("رمز جایی ذخیره نمی‌شود و هیچ قفلی را باز نمی‌کند.", 16);
+                  button("رمز دلخواه", () -> showCustom(domain));
+                  button("رمز تصادفی ۱۲ رقمی", () -> showRandom(domain));
+                  button("انصراف", this::showMain);
+              }
+
+              private void showCustom(String domain) {
+                  screen("رمز دلخواه");
+                  EditText a = passwordField("حداقل ۱۲ رقم یا حرف");
+                  EditText b = passwordField("تکرار رمز");
+                  button("ادامه", () -> {
+                      String p = digits(a);
+                      if (p.length() < 12) toast("رمز باید حداقل ۱۲ نویسه باشد");
+                      else if (!p.equals(digits(b))) toast("دو رمز یکسان نیستند");
+                      else confirm(domain);
+                  });
+                  button("بازگشت", () -> showPasswordChoice(domain));
+              }
+
+              private void showRandom(String domain) {
+                  SecureRandom random = new SecureRandom();
+                  StringBuilder s = new StringBuilder();
+                  for (int i = 0; i < 12; i++) s.append(random.nextInt(10));
+                  screen("رمز تصادفی");
+                  text("این رمز فقط همین یک بار نشان داده می‌شود.", 16);
+                  TextView code = text(s.toString(), 34);
+                  code.setTextDirection(View.TEXT_DIRECTION_LTR);
+                  code.setGravity(android.view.Gravity.CENTER);
+                  button("ادامه", () -> confirm(domain));
+                  button("بازگشت", () -> showPasswordChoice(domain));
+              }
+
+              private void showMain() {
+                  screen("قفل لینک");
+                  text(DnsVpnService.running ? "✅ مسدودسازی فعال است" : "⚠️ مسدودسازی خاموش است", 18);
+                  button("فعال‌سازی", this::startVpn);
+                  EditText link = field("example.com", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+                  button("بلاک دائمی", () -> {
+                      String domain = Store.toDomain(link.getText().toString());
+                      if (domain == null) toast("نشانی معتبر نیست");
+                      else showPasswordChoice(domain);
+                  });
+                  button("تنظیمات VPN گوشی", () -> startActivity(new Intent(Settings.ACTION_VPN_SETTINGS)));
+                  TreeSet<String> domains = new TreeSet<>(store.domains());
+                  text("دامنه‌های بلاک‌شده (" + domains.size() + ")", 18);
+                  for (String d : domains) text(d, 16).setTextDirection(View.TEXT_DIRECTION_LTR);
+              }
+
+              private void confirm(String domain) {
+                  new AlertDialog.Builder(this)
+                          .setTitle("بلاک برای همیشه؟")
+                          .setMessage("\u2066" + domain + "\u2069\nو همه‌ی زیردامنه‌هایش بلاک می‌شوند. "
+                                  + "هیچ راهی برای حذف یا ویرایش نیست.")
+                          .setPositiveButton("بله، بلاک کن", (d, w) -> {
+                              store.add(domain);
+                              showMain();
+                          })
+                          .setNegativeButton("انصراف", null)
+                          .show();
+              }
+
+              private void startVpn() {
+                  Intent consent = VpnService.prepare(this);
+                  if (consent != null) startActivityForResult(consent, 1);
+                  else onActivityResult(1, RESULT_OK, null);
+              }
+
+              @Override
+              protected void onActivityResult(int request, int result, Intent data) {
+                  if (request != 1 || result != RESULT_OK) return;
+                  Intent service = new Intent(this, DnsVpnService.class);
+                  if (Build.VERSION.SDK_INT >= 26) startForegroundService(service);
+                  else startService(service);
+                  if (root != null) root.postDelayed(new Runnable() { @Override public void run() { showMain(); } }, 800);
+              }
+          }
+          LINKLOCK_EOF
+      - name: Restore signing key
+        run: echo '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' | base64 -d > debug.keystore
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LinkLock-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
