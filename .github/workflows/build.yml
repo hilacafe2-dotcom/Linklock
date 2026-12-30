@@ -33,7 +33,7 @@ jobs:
                   applicationId 'ir.linklock.app'
                   minSdk 24
                   targetSdk 33
-                  versionCode 2
+                  versionCode 3
                   versionName '1.0'
               }
               signingConfigs {
@@ -69,7 +69,7 @@ jobs:
                   <activity
                       android:name=".MainActivity"
                       android:exported="true"
-                      android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+                      android:configChanges="orientation|screenSize|keyboardHidden">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
@@ -101,6 +101,38 @@ jobs:
               android:accessibilityFlags="flagReportViewIds"
               android:canRetrieveWindowContent="true"
               android:notificationTimeout="200" />
+          LINKLOCK_EOF
+      - name: Write ic_home.xml
+        run: |
+          mkdir -p "$(dirname app/src/main/res/drawable/ic_home.xml)"
+          cat > app/src/main/res/drawable/ic_home.xml <<'LINKLOCK_EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000" android:pathData="M10,20v-6h4v6h5v-8h3L12,3 2,12h3v8z" />
+          </vector>
+          LINKLOCK_EOF
+      - name: Write ic_list.xml
+        run: |
+          mkdir -p "$(dirname app/src/main/res/drawable/ic_list.xml)"
+          cat > app/src/main/res/drawable/ic_list.xml <<'LINKLOCK_EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000" android:pathData="M3,5h2v2H3zM7,5h14v2H7zM3,11h2v2H3zM7,11h14v2H7zM3,17h2v2H3zM7,17h14v2H7z" />
+          </vector>
+          LINKLOCK_EOF
+      - name: Write ic_help.xml
+        run: |
+          mkdir -p "$(dirname app/src/main/res/drawable/ic_help.xml)"
+          cat > app/src/main/res/drawable/ic_help.xml <<'LINKLOCK_EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000" android:pathData="M11,7h2v2h-2zM11,11h2v6h-2zM12,2a10,10 0,1 0,0 20a10,10 0,0 0,0 -20zM12,20a8,8 0,1 1,0 -16a8,8 0,0 1,0 16z" />
+          </vector>
+          LINKLOCK_EOF
+      - name: Write ic_shield.xml
+        run: |
+          mkdir -p "$(dirname app/src/main/res/drawable/ic_shield.xml)"
+          cat > app/src/main/res/drawable/ic_shield.xml <<'LINKLOCK_EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FF000000" android:pathData="M12,1L3,5v6c0,5.55 3.84,10.74 9,12c5.16,-1.26 9,-6.45 9,-12V5z" />
+          </vector>
           LINKLOCK_EOF
       - name: Write Store.java
         run: |
@@ -172,6 +204,14 @@ jobs:
                   } catch (IllegalArgumentException e) {
                       return null;
                   }
+              }
+
+              String category(String domain) { return p.getString("cat:" + domain, "سایر"); }
+
+              void add(String domain, String category) {
+                  // An already blocked domain keeps its first category: nothing is editable.
+                  if (!domains().contains(domain)) p.edit().putString("cat:" + domain, category).commit();
+                  add(domain);
               }
           }
           LINKLOCK_EOF
@@ -281,13 +321,20 @@ jobs:
           import android.app.Activity;
           import android.app.AlertDialog;
           import android.content.Intent;
-          import android.os.Build;
+          import android.content.res.ColorStateList;
+          import android.content.res.Configuration;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.graphics.drawable.RippleDrawable;
           import android.os.Bundle;
           import android.provider.Settings;
+          import android.text.Editable;
           import android.text.InputType;
+          import android.text.TextWatcher;
+          import android.view.Gravity;
           import android.view.View;
           import android.view.WindowManager;
-          import android.widget.Button;
           import android.widget.EditText;
           import android.widget.LinearLayout;
           import android.widget.ScrollView;
@@ -298,63 +345,175 @@ jobs:
           import java.util.TreeSet;
 
           public class MainActivity extends Activity {
+              private static final String[] CATS = {"اجتماعی", "سرگرمی", "بزرگسال", "سایر"};
+              private static final String[] TABS = {"خانه", "فهرست", "راهنما"};
+
+              private static final int[] ICONS = {R.drawable.ic_home, R.drawable.ic_list, R.drawable.ic_help};
+
               private Store store;
-              private LinearLayout root;
-              private boolean waiting;
+              private LinearLayout body;
+              private int tab;
+              private boolean inFlow, dark;
+              private String category = CATS[0];
+              private int bg, card, fg, muted, line, accent, onAccent, ok, warn;
 
               @Override
               protected void onCreate(Bundle state) {
                   super.onCreate(state);
                   getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
                   store = new Store(this);
-                  showMain();
+                  dark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                          == Configuration.UI_MODE_NIGHT_YES;
+                  bg = color(dark ? "#09090B" : "#F4F4F5");
+                  card = color(dark ? "#18181B" : "#FFFFFF");
+                  fg = color(dark ? "#FAFAFA" : "#18181B");
+                  muted = color(dark ? "#A1A1AA" : "#62626B");
+                  line = color(dark ? "#2E2E33" : "#E4E4E7");
+                  accent = color(dark ? "#818CF8" : "#4F46E5");
+                  onAccent = color(dark ? "#1E1B4B" : "#FFFFFF");
+                  ok = color(dark ? "#4ADE80" : "#15803D");
+                  warn = color(dark ? "#FBBF24" : "#B45309");
+                  getWindow().setStatusBarColor(bg);
+                  getWindow().setNavigationBarColor(card);
+                  if (!dark) getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
               }
 
-              private void screen(String title) {
-                  root = new LinearLayout(this);
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  if (!inFlow) show(tab);
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (inFlow || tab != 0) show(0);
+                  else super.onBackPressed();
+              }
+
+              private static int color(String hex) { return Color.parseColor(hex); }
+
+              private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+              private GradientDrawable shape(int fill, int stroke) {
+                  GradientDrawable d = new GradientDrawable();
+                  d.setColor(fill);
+                  d.setCornerRadius(dp(14));
+                  d.setStroke(dp(1), stroke);
+                  return d;
+              }
+
+              private void page(String title, String subtitle, boolean nav) {
+                  LinearLayout root = new LinearLayout(this);
                   root.setOrientation(LinearLayout.VERTICAL);
                   root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
-                  int pad = (int) (20 * getResources().getDisplayMetrics().density);
-                  root.setPadding(pad, pad, pad, pad);
+                  root.setBackgroundColor(bg);
+                  root.setFitsSystemWindows(true);
                   ScrollView scroll = new ScrollView(this);
-                  scroll.setFitsSystemWindows(true);
-                  scroll.addView(root);
-                  setContentView(scroll);
-                  text(title, 24);
+                  body = new LinearLayout(this);
+                  body.setOrientation(LinearLayout.VERTICAL);
+                  body.setPadding(dp(16), dp(20), dp(16), dp(24));
+                  scroll.addView(body);
+                  root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+                  text(body, title, 28, fg).setTypeface(Typeface.DEFAULT_BOLD);
+                  text(body, subtitle, 15, muted);
+                  if (nav) {
+                      LinearLayout bar = row(root);
+                      bar.setBackgroundColor(card);
+                      bar.setPadding(dp(8), dp(8), dp(8), dp(8));
+                      for (int i = 0; i < TABS.length; i++) {
+                          final int n = i;
+                          TextView item = chip(bar, TABS[i], i == tab, () -> show(n));
+                          icon(item, ICONS[i], i == tab ? onAccent : muted, false);
+                      }
+                  }
+                  setContentView(root);
               }
 
-              private TextView text(String s, int size) {
+              /** Places a tinted vector icon above the label, or at its start. */
+              private void icon(TextView view, int res, int tint, boolean atStart) {
+                  android.graphics.drawable.Drawable d = getDrawable(res).mutate();
+                  d.setTint(tint);
+                  if (atStart) view.setCompoundDrawablesRelativeWithIntrinsicBounds(d, null, null, null);
+                  else view.setCompoundDrawablesWithIntrinsicBounds(null, d, null, null);
+                  view.setCompoundDrawablePadding(dp(8));
+                  if (!atStart) view.setPadding(0, dp(6), 0, dp(6));
+              }
+
+              private TextView text(LinearLayout parent, String s, int size, int c) {
                   TextView t = new TextView(this);
                   t.setText(s);
                   t.setTextSize(size);
+                  t.setTextColor(c);
                   t.setTextDirection(View.TEXT_DIRECTION_RTL);
-                  t.setPadding(0, 12, 0, 12);
-                  root.addView(t, new LinearLayout.LayoutParams(-1, -2));
+                  t.setPadding(0, dp(4), 0, dp(4));
+                  parent.addView(t, new LinearLayout.LayoutParams(-1, -2));
                   return t;
               }
 
-              private void button(String label, Runnable action) {
-                  Button b = new Button(this);
-                  b.setText(label);
-                  b.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { action.run(); } });
-                  root.addView(b, new LinearLayout.LayoutParams(-1, -2));
+              private LinearLayout card() {
+                  LinearLayout c = new LinearLayout(this);
+                  c.setOrientation(LinearLayout.VERTICAL);
+                  c.setBackground(shape(card, line));
+                  c.setPadding(dp(16), dp(14), dp(16), dp(14));
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+                  p.topMargin = dp(12);
+                  body.addView(c, p);
+                  return c;
               }
 
-              private EditText field(String hint, int type) {
+              private LinearLayout row(LinearLayout parent) {
+                  LinearLayout r = new LinearLayout(this);
+                  parent.addView(r, new LinearLayout.LayoutParams(-1, -2));
+                  return r;
+              }
+
+              private TextView pressable(String label, int fill, int stroke, int c, Runnable action) {
+                  TextView t = new TextView(this);
+                  t.setText(label);
+                  t.setTextColor(c);
+                  t.setTextSize(15);
+                  t.setTypeface(Typeface.DEFAULT_BOLD);
+                  t.setGravity(Gravity.CENTER);
+                  t.setMinHeight(dp(48));
+                  t.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33888888), shape(fill, stroke), null));
+                  t.setFocusable(true);
+                  t.setOnClickListener(v -> action.run());
+                  return t;
+              }
+
+              private void button(LinearLayout parent, String label, boolean primary, Runnable action) {
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+                  p.topMargin = dp(10);
+                  parent.addView(pressable(label, primary ? accent : card, primary ? accent : line,
+                          primary ? onAccent : fg, action), p);
+              }
+
+              private TextView chip(LinearLayout parent, String label, boolean selected, Runnable action) {
+                  TextView t = pressable(label, selected ? accent : card, selected ? accent : line,
+                          selected ? onAccent : muted, action);
+                  t.setSelected(selected);
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1);
+                  p.setMargins(dp(3), dp(6), dp(3), 0);
+                  parent.addView(t, p);
+                  return t;
+              }
+
+              private EditText field(LinearLayout parent, String hint, int type) {
                   EditText e = new EditText(this);
                   e.setHint(hint);
                   e.setInputType(type);
+                  e.setTextColor(fg);
+                  e.setHintTextColor(muted);
                   e.setTextDirection(View.TEXT_DIRECTION_LTR);
                   e.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-                  root.addView(e, new LinearLayout.LayoutParams(-1, -2));
+                  e.setBackground(shape(bg, line));
+                  e.setPadding(dp(14), dp(14), dp(14), dp(14));
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+                  p.topMargin = dp(10);
+                  parent.addView(e, p);
                   return e;
               }
 
-              private EditText passwordField(String hint) {
-                  return field(hint, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-              }
-
-              /** Persian and Arabic digits are treated as ASCII digits. */
               private static String digits(EditText e) {
                   StringBuilder s = new StringBuilder();
                   for (char c : e.getText().toString().toCharArray()) {
@@ -365,78 +524,156 @@ jobs:
 
               private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
 
-              /** The password is created and then thrown away: nothing in the app can unblock a domain. */
-              private void showPasswordChoice(String domain) {
-                  screen("ساخت رمز قفل");
-                  text("\u2066" + domain + "\u2069", 18);
-                  text("رمز جایی ذخیره نمی‌شود و هیچ قفلی را باز نمی‌کند.", 16);
-                  button("رمز دلخواه", () -> showCustom(domain));
-                  button("رمز تصادفی ۱۲ رقمی", () -> showRandom(domain));
-                  button("انصراف", this::showMain);
+              private void show(int which) {
+                  tab = which;
+                  inFlow = false;
+                  if (which == 0) home();
+                  else if (which == 1) list();
+                  else guide();
               }
 
-              private void showCustom(String domain) {
-                  screen("رمز دلخواه");
-                  EditText a = passwordField("حداقل ۱۲ رقم یا حرف");
-                  EditText b = passwordField("تکرار رمز");
-                  button("ادامه", () -> {
-                      String p = digits(a);
-                      if (p.length() < 12) toast("رمز باید حداقل ۱۲ نویسه باشد");
-                      else if (!p.equals(digits(b))) toast("دو رمز یکسان نیستند");
+              private void home() {
+                  page("قفل لینک", "مسدودسازی دائمی سایت‌ها", true);
+                  boolean on = BlockService.running;
+                  LinearLayout status = card();
+                  icon(text(status, on ? "محافظت فعال است" : "محافظت خاموش است", 18, on ? ok : warn),
+                          R.drawable.ic_shield, on ? ok : warn, true);
+                  text(status, store.domains().size() + " دامنه در فهرست", 14, muted);
+                  if (!on) button(status, "فعال‌سازی", false,
+                          () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+
+                  LinearLayout add = card();
+                  text(add, "افزودن سایت", 18, fg);
+                  text(add, "نشانی سایت", 14, muted);
+                  EditText link = field(add, "example.com", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+                  text(add, "دسته", 14, muted);
+                  LinearLayout chips = row(add);
+                  final TextView[] views = new TextView[CATS.length];
+                  for (int i = 0; i < CATS.length; i++) {
+                      final String cat = CATS[i];
+                      views[i] = chip(chips, cat, cat.equals(category), () -> {
+                          category = cat;
+                          for (int j = 0; j < CATS.length; j++) {
+                              boolean sel = CATS[j].equals(cat);
+                              views[j].setSelected(sel);
+                              views[j].setTextColor(sel ? onAccent : muted);
+                              views[j].setBackground(shape(sel ? accent : card, sel ? accent : line));
+                          }
+                      });
+                  }
+                  button(add, "ادامه", true, () -> {
+                      String domain = Store.toDomain(link.getText().toString());
+                      if (domain == null) link.setError("نشانی معتبر نیست");
+                      else if (store.domains().contains(domain)) link.setError("قبلاً مسدود شده است");
+                      else choosePassword(domain);
+                  });
+              }
+
+              private void list() {
+                  page("فهرست مسدودها", "این فهرست قابل حذف یا ویرایش نیست", true);
+                  EditText search = field(body, "جست‌وجو", InputType.TYPE_CLASS_TEXT);
+                  LinearLayout results = new LinearLayout(this);
+                  results.setOrientation(LinearLayout.VERTICAL);
+                  body.addView(results);
+                  search.addTextChangedListener(new TextWatcher() {
+                      public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+                      public void onTextChanged(CharSequence s, int a, int b, int c) { fill(results, s.toString()); }
+                      public void afterTextChanged(Editable s) { }
+                  });
+                  fill(results, "");
+              }
+
+              private void fill(LinearLayout results, String query) {
+                  results.removeAllViews();
+                  TreeSet<String> all = new TreeSet<>(store.domains());
+                  String q = query.trim().toLowerCase();
+                  boolean any = false;
+                  LinearLayout outer = body;
+                  body = results;
+                  for (String cat : CATS) {
+                      TreeSet<String> group = new TreeSet<>();
+                      for (String d : all) if (store.category(d).equals(cat) && d.contains(q)) group.add(d);
+                      if (group.isEmpty()) continue;
+                      any = true;
+                      LinearLayout c = card();
+                      text(c, cat + " (" + group.size() + ")", 14, accent);
+                      for (String d : group) text(c, d, 16, fg).setTextDirection(View.TEXT_DIRECTION_LTR);
+                  }
+                  if (!any) text(card(), all.isEmpty() ? "هنوز سایتی اضافه نشده است." : "نتیجه‌ای پیدا نشد.", 15, muted);
+                  body = outer;
+              }
+
+              private void guide() {
+                  page("راهنما", "راه‌اندازی و محدودیت‌ها", true);
+                  String[][] items = {
+                          {"۱. دسترس‌پذیری", "سرویس «قفل لینک» را روشن کنید. اگر خاکستری بود، از اطلاعات برنامه «اجازه‌ی تنظیمات محدودشده» را بدهید."},
+                          {"۲. باتری", "محدودیت باتری و اجرای پس‌زمینه را بردارید."},
+                          {"محدودیت‌ها", "فقط مرورگرهای شناخته‌شده بررسی می‌شوند. برنامه‌ها و مرورگر داخلی آن‌ها مسدود نمی‌شوند. خاموش کردن سرویس یا حذف برنامه بلاک را از کار می‌اندازد."},
+                  };
+                  for (String[] item : items) {
+                      LinearLayout c = card();
+                      text(c, item[0], 17, fg);
+                      text(c, item[1], 15, muted);
+                  }
+              }
+
+              private void flow(String title, String subtitle) {
+                  inFlow = true;
+                  page(title, subtitle, false);
+              }
+
+              private void choosePassword(String domain) {
+                  flow("ساخت رمز قفل", "رمز ذخیره نمی‌شود و هیچ قفلی را باز نمی‌کند.");
+                  LinearLayout c = card();
+                  text(c, domain, 20, fg).setTextDirection(View.TEXT_DIRECTION_LTR);
+                  button(c, "رمز تصادفی ۱۲ رقمی", true, () -> randomPassword(domain));
+                  button(c, "رمز دلخواه", false, () -> customPassword(domain));
+                  button(c, "انصراف", false, () -> show(0));
+              }
+
+              private void customPassword(String domain) {
+                  flow("رمز دلخواه", "حداقل ۱۲ رقم یا حرف");
+                  LinearLayout c = card();
+                  int type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD;
+                  text(c, "رمز", 14, muted);
+                  EditText a = field(c, "", type);
+                  text(c, "تکرار رمز", 14, muted);
+                  EditText b = field(c, "", type);
+                  button(c, "ادامه", true, () -> {
+                      if (digits(a).length() < 12) a.setError("حداقل ۱۲ نویسه");
+                      else if (!digits(a).equals(digits(b))) b.setError("یکسان نیست");
                       else confirm(domain);
                   });
-                  button("بازگشت", () -> showPasswordChoice(domain));
+                  button(c, "بازگشت", false, () -> choosePassword(domain));
               }
 
-              private void showRandom(String domain) {
+              private void randomPassword(String domain) {
                   SecureRandom random = new SecureRandom();
                   StringBuilder s = new StringBuilder();
                   for (int i = 0; i < 12; i++) s.append(random.nextInt(10));
-                  screen("رمز تصادفی");
-                  text("این رمز فقط همین یک بار نشان داده می‌شود.", 16);
-                  TextView code = text(s.toString(), 34);
+                  flow("رمز تصادفی", "فقط همین یک بار نشان داده می‌شود.");
+                  LinearLayout c = card();
+                  TextView code = text(c, s.toString(), 32, fg);
                   code.setTextDirection(View.TEXT_DIRECTION_LTR);
-                  code.setGravity(android.view.Gravity.CENTER);
-                  button("ادامه", () -> confirm(domain));
-                  button("بازگشت", () -> showPasswordChoice(domain));
-              }
-
-              private void showMain() {
-                  screen("قفل لینک");
-                  text(BlockService.running ? "✅ مسدودسازی فعال است" : "⚠️ مسدودسازی خاموش است", 18);
-                  button("فعال‌سازی در تنظیمات دسترس‌پذیری", () -> {
-                      waiting = true;
-                      startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-                  });
-                  EditText link = field("example.com", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-                  button("بلاک دائمی", () -> {
-                      String domain = Store.toDomain(link.getText().toString());
-                      if (domain == null) toast("نشانی معتبر نیست");
-                      else showPasswordChoice(domain);
-                  });
-                  TreeSet<String> domains = new TreeSet<>(store.domains());
-                  text("دامنه‌های بلاک‌شده (" + domains.size() + ")", 18);
-                  for (String d : domains) text(d, 16).setTextDirection(View.TEXT_DIRECTION_LTR);
+                  code.setGravity(Gravity.CENTER);
+                  code.setTypeface(Typeface.MONOSPACE);
+                  button(c, "ادامه", true, () -> confirm(domain));
+                  button(c, "بازگشت", false, () -> choosePassword(domain));
               }
 
               private void confirm(String domain) {
-                  new AlertDialog.Builder(this)
+                  new AlertDialog.Builder(this, dark ? android.R.style.Theme_Material_Dialog_Alert
+                          : android.R.style.Theme_Material_Light_Dialog_Alert)
                           .setTitle("بلاک برای همیشه؟")
-                          .setMessage("\u2066" + domain + "\u2069\nو همه‌ی زیردامنه‌هایش بلاک می‌شوند. "
-                                  + "هیچ راهی برای حذف یا ویرایش نیست.")
+                          .setMessage("\u2066" + domain + "\u2069\nدسته: " + category
+                                  + "\nهمه‌ی زیردامنه‌ها هم بلاک می‌شوند و راهی برای حذف نیست.")
                           .setPositiveButton("بله، بلاک کن", (d, w) -> {
-                              store.add(domain);
-                              showMain();
+                              store.add(domain, category);
+                              toast("به فهرست اضافه شد");
+                              show(0);
                           })
                           .setNegativeButton("انصراف", null)
                           .show();
-              }
-
-              @Override
-              protected void onResume() {
-                  super.onResume();
-                  // Refresh the status after returning from system settings.
-                  if (waiting) { waiting = false; showMain(); }
               }
           }
           LINKLOCK_EOF
