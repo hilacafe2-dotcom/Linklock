@@ -33,7 +33,7 @@ jobs:
                   applicationId 'ir.linklock.app'
                   minSdk 24
                   targetSdk 33
-                  versionCode 3
+                  versionCode 4
                   versionName '1.0'
               }
               signingConfigs {
@@ -60,6 +60,8 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'LINKLOCK_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+
               <application
                   android:label="قفل لینک"
                   android:icon="@android:drawable/ic_lock_lock"
@@ -213,6 +215,29 @@ jobs:
                   if (!domains().contains(domain)) p.edit().putString("cat:" + domain, category).commit();
                   add(domain);
               }
+
+              boolean hasPassword() { return p.contains("list_hash"); }
+
+              void setPassword(String password) throws Exception {
+                  if (hasPassword()) return;
+                  byte[] salt = new byte[16];
+                  new java.security.SecureRandom().nextBytes(salt);
+                  p.edit().putString("list_salt", android.util.Base64.encodeToString(salt, android.util.Base64.NO_WRAP))
+                          .putString("list_hash", hash(password, salt)).commit();
+              }
+
+              boolean check(String password) throws Exception {
+                  byte[] salt = android.util.Base64.decode(p.getString("list_salt", ""), android.util.Base64.NO_WRAP);
+                  return java.security.MessageDigest.isEqual(hash(password, salt).getBytes(),
+                          p.getString("list_hash", "").getBytes());
+              }
+
+              private static String hash(String password, byte[] salt) throws Exception {
+                  javax.crypto.spec.PBEKeySpec spec =
+                          new javax.crypto.spec.PBEKeySpec(password.toCharArray(), salt, 120000, 256);
+                  return android.util.Base64.encodeToString(javax.crypto.SecretKeyFactory
+                          .getInstance("PBKDF2WithHmacSHA1").generateSecret(spec).getEncoded(), android.util.Base64.NO_WRAP);
+              }
           }
           LINKLOCK_EOF
       - name: Write BlockService.java
@@ -327,6 +352,9 @@ jobs:
           import android.graphics.Typeface;
           import android.graphics.drawable.GradientDrawable;
           import android.graphics.drawable.RippleDrawable;
+          import android.hardware.biometrics.BiometricPrompt;
+          import android.os.Build;
+          import android.os.CancellationSignal;
           import android.os.Bundle;
           import android.provider.Settings;
           import android.text.Editable;
@@ -353,7 +381,7 @@ jobs:
               private Store store;
               private LinearLayout body;
               private int tab;
-              private boolean inFlow, dark;
+              private boolean inFlow, dark, unlocked;
               private String category = CATS[0];
               private int bg, card, fg, muted, line, accent, onAccent, ok, warn;
 
@@ -385,6 +413,12 @@ jobs:
               }
 
               @Override
+              protected void onStop() {
+                  unlocked = false;
+                  super.onStop();
+              }
+
+              @Override
               public void onBackPressed() {
                   if (inFlow || tab != 0) show(0);
                   else super.onBackPressed();
@@ -397,7 +431,7 @@ jobs:
               private GradientDrawable shape(int fill, int stroke) {
                   GradientDrawable d = new GradientDrawable();
                   d.setColor(fill);
-                  d.setCornerRadius(dp(14));
+                  d.setCornerRadius(dp(18));
                   d.setStroke(dp(1), stroke);
                   return d;
               }
@@ -454,7 +488,8 @@ jobs:
                   LinearLayout c = new LinearLayout(this);
                   c.setOrientation(LinearLayout.VERTICAL);
                   c.setBackground(shape(card, line));
-                  c.setPadding(dp(16), dp(14), dp(16), dp(14));
+                  c.setPadding(dp(18), dp(18), dp(18), dp(18));
+                  c.setElevation(dp(dark ? 0 : 2));
                   LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
                   p.topMargin = dp(12);
                   body.addView(c, p);
@@ -525,21 +560,29 @@ jobs:
               private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
 
               private void show(int which) {
+                  if (which != 1) unlocked = false;
                   tab = which;
                   inFlow = false;
                   if (which == 0) home();
-                  else if (which == 1) list();
+                  else if (which == 1) openList();
                   else guide();
               }
 
               private void home() {
                   page("قفل لینک", "مسدودسازی دائمی سایت‌ها", true);
                   boolean on = BlockService.running;
-                  LinearLayout status = card();
-                  icon(text(status, on ? "محافظت فعال است" : "محافظت خاموش است", 18, on ? ok : warn),
-                          R.drawable.ic_shield, on ? ok : warn, true);
-                  text(status, store.domains().size() + " دامنه در فهرست", 14, muted);
-                  if (!on) button(status, "فعال‌سازی", false,
+                  LinearLayout hero = card();
+                  GradientDrawable gradient = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                          on ? new int[]{color("#4338CA"), color("#7E22CE")} : new int[]{color("#9A3412"), color("#BE123C")});
+                  gradient.setCornerRadius(dp(24));
+                  hero.setBackground(gradient);
+                  hero.setPadding(dp(20), dp(24), dp(20), dp(24));
+                  TextView state = text(hero, on ? "محافظت فعال است" : "محافظت خاموش است", 22, Color.WHITE);
+                  state.setTypeface(Typeface.DEFAULT_BOLD);
+                  state.setGravity(Gravity.CENTER);
+                  icon(state, R.drawable.ic_shield, Color.WHITE, false);
+                  text(hero, store.domains().size() + " سایت برای همیشه مسدود", 15, Color.WHITE).setGravity(Gravity.CENTER);
+                  if (!on) button(hero, "فعال‌سازی", false,
                           () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
 
                   LinearLayout add = card();
@@ -565,7 +608,8 @@ jobs:
                       String domain = Store.toDomain(link.getText().toString());
                       if (domain == null) link.setError("نشانی معتبر نیست");
                       else if (store.domains().contains(domain)) link.setError("قبلاً مسدود شده است");
-                      else choosePassword(domain);
+                      else if (store.hasPassword()) confirm(domain);
+                      else createPassword(() -> confirm(domain));
                   });
               }
 
@@ -597,10 +641,78 @@ jobs:
                       any = true;
                       LinearLayout c = card();
                       text(c, cat + " (" + group.size() + ")", 14, accent);
-                      for (String d : group) text(c, d, 16, fg).setTextDirection(View.TEXT_DIRECTION_LTR);
+                      for (String d : group) domainRow(c, d);
                   }
                   if (!any) text(card(), all.isEmpty() ? "هنوز سایتی اضافه نشده است." : "نتیجه‌ای پیدا نشد.", 15, muted);
                   body = outer;
+              }
+
+              private void domainRow(LinearLayout parent, String domain) {
+                  LinearLayout r = row(parent);
+                  r.setGravity(Gravity.CENTER_VERTICAL);
+                  r.setPadding(0, dp(8), 0, dp(8));
+                  TextView avatar = new TextView(this);
+                  avatar.setText(domain.substring(0, 1).toUpperCase());
+                  avatar.setTextColor(onAccent);
+                  avatar.setTypeface(Typeface.DEFAULT_BOLD);
+                  avatar.setGravity(Gravity.CENTER);
+                  avatar.setBackground(shape(accent, accent));
+                  r.addView(avatar, new LinearLayout.LayoutParams(dp(40), dp(40)));
+                  TextView name = new TextView(this);
+                  name.setText(domain);
+                  name.setTextSize(16);
+                  name.setTextColor(fg);
+                  name.setTextDirection(View.TEXT_DIRECTION_LTR);
+                  name.setPadding(dp(12), 0, dp(12), 0);
+                  r.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+              }
+
+              private void openList() {
+                  if (unlocked) list();
+                  else if (store.hasPassword()) lockScreen();
+                  else if (store.domains().isEmpty()) list();
+                  else createPassword(() -> show(1));
+              }
+
+              private void lockScreen() {
+                  page("فهرست قفل است", "با رمز یا اثر انگشت باز کنید", true);
+                  LinearLayout c = card();
+                  text(c, "رمز", 14, muted);
+                  EditText e = field(c, "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                  button(c, "باز کردن", true, () -> {
+                      try {
+                          if (store.check(digits(e))) unlock();
+                          else e.setError("رمز نادرست است");
+                      } catch (Exception ex) {
+                          toast("خطا در بررسی رمز");
+                      }
+                  });
+                  if (Build.VERSION.SDK_INT >= 28) button(c, "اثر انگشت", false, this::fingerprint);
+              }
+
+              private void unlock() {
+                  unlocked = true;
+                  show(1);
+              }
+
+              @android.annotation.TargetApi(28)
+              private void fingerprint() {
+                  new BiometricPrompt.Builder(this)
+                          .setTitle("باز کردن فهرست")
+                          .setNegativeButton("استفاده از رمز", getMainExecutor(), (d, w) -> { })
+                          .build()
+                          .authenticate(new CancellationSignal(), getMainExecutor(),
+                                  new BiometricPrompt.AuthenticationCallback() {
+                                      @Override
+                                      public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                                          unlock();
+                                      }
+
+                                      @Override
+                                      public void onAuthenticationError(int code, CharSequence message) {
+                                          toast(message.toString());
+                                      }
+                                  });
               }
 
               private void guide() {
@@ -622,16 +734,15 @@ jobs:
                   page(title, subtitle, false);
               }
 
-              private void choosePassword(String domain) {
-                  flow("ساخت رمز قفل", "رمز ذخیره نمی‌شود و هیچ قفلی را باز نمی‌کند.");
+              private void createPassword(Runnable next) {
+                  flow("ساخت رمز فهرست", "فقط یک بار ساخته می‌شود و قابل تغییر یا بازیابی نیست.");
                   LinearLayout c = card();
-                  text(c, domain, 20, fg).setTextDirection(View.TEXT_DIRECTION_LTR);
-                  button(c, "رمز تصادفی ۱۲ رقمی", true, () -> randomPassword(domain));
-                  button(c, "رمز دلخواه", false, () -> customPassword(domain));
+                  button(c, "رمز تصادفی ۱۲ رقمی", true, () -> randomPassword(next));
+                  button(c, "رمز دلخواه", false, () -> customPassword(next));
                   button(c, "انصراف", false, () -> show(0));
               }
 
-              private void customPassword(String domain) {
+              private void customPassword(Runnable next) {
                   flow("رمز دلخواه", "حداقل ۱۲ رقم یا حرف");
                   LinearLayout c = card();
                   int type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD;
@@ -639,26 +750,36 @@ jobs:
                   EditText a = field(c, "", type);
                   text(c, "تکرار رمز", 14, muted);
                   EditText b = field(c, "", type);
-                  button(c, "ادامه", true, () -> {
+                  button(c, "ذخیره", true, () -> {
                       if (digits(a).length() < 12) a.setError("حداقل ۱۲ نویسه");
                       else if (!digits(a).equals(digits(b))) b.setError("یکسان نیست");
-                      else confirm(domain);
+                      else save(digits(a), next);
                   });
-                  button(c, "بازگشت", false, () -> choosePassword(domain));
+                  button(c, "بازگشت", false, () -> createPassword(next));
               }
 
-              private void randomPassword(String domain) {
+              private void randomPassword(Runnable next) {
                   SecureRandom random = new SecureRandom();
                   StringBuilder s = new StringBuilder();
                   for (int i = 0; i < 12; i++) s.append(random.nextInt(10));
-                  flow("رمز تصادفی", "فقط همین یک بار نشان داده می‌شود.");
+                  flow("رمز تصادفی", "فقط همین یک بار نشان داده می‌شود. آن را بنویسید.");
                   LinearLayout c = card();
                   TextView code = text(c, s.toString(), 32, fg);
                   code.setTextDirection(View.TEXT_DIRECTION_LTR);
                   code.setGravity(Gravity.CENTER);
                   code.setTypeface(Typeface.MONOSPACE);
-                  button(c, "ادامه", true, () -> confirm(domain));
-                  button(c, "بازگشت", false, () -> choosePassword(domain));
+                  button(c, "یادداشت کردم", true, () -> save(s.toString(), next));
+                  button(c, "بازگشت", false, () -> createPassword(next));
+              }
+
+              private void save(String password, Runnable next) {
+                  try {
+                      store.setPassword(password);
+                      show(0);
+                      next.run();
+                  } catch (Exception e) {
+                      toast("ذخیره‌ی رمز ناموفق بود");
+                  }
               }
 
               private void confirm(String domain) {
