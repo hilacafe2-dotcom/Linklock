@@ -33,7 +33,7 @@ jobs:
                   applicationId 'ir.linklock.app'
                   minSdk 24
                   targetSdk 33
-                  versionCode 1
+                  versionCode 2
                   versionName '1.0'
               }
               signingConfigs {
@@ -60,11 +60,6 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'LINKLOCK_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <uses-permission android:name="android.permission.INTERNET" />
-              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-
               <application
                   android:label="قفل لینک"
                   android:icon="@android:drawable/ic_lock_lock"
@@ -81,15 +76,31 @@ jobs:
                       </intent-filter>
                   </activity>
                   <service
-                      android:name=".DnsVpnService"
+                      android:name=".BlockService"
+                      android:label="قفل لینک"
                       android:exported="false"
-                      android:permission="android.permission.BIND_VPN_SERVICE">
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
                       <intent-filter>
-                          <action android:name="android.net.VpnService" />
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
                       </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/service" />
                   </service>
               </application>
           </manifest>
+          LINKLOCK_EOF
+      - name: Write service.xml
+        run: |
+          mkdir -p "$(dirname app/src/main/res/xml/service.xml)"
+          cat > app/src/main/res/xml/service.xml <<'LINKLOCK_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagReportViewIds"
+              android:canRetrieveWindowContent="true"
+              android:notificationTimeout="200" />
           LINKLOCK_EOF
       - name: Write Store.java
         run: |
@@ -164,226 +175,99 @@ jobs:
               }
           }
           LINKLOCK_EOF
-      - name: Write DnsVpnService.java
+      - name: Write BlockService.java
         run: |
-          mkdir -p "$(dirname app/src/main/java/ir/linklock/app/DnsVpnService.java)"
-          cat > app/src/main/java/ir/linklock/app/DnsVpnService.java <<'LINKLOCK_EOF'
+          mkdir -p "$(dirname app/src/main/java/ir/linklock/app/BlockService.java)"
+          cat > app/src/main/java/ir/linklock/app/BlockService.java <<'LINKLOCK_EOF'
           package ir.linklock.app;
 
-          import android.app.Notification;
-          import android.app.NotificationChannel;
-          import android.app.NotificationManager;
+          import android.accessibilityservice.AccessibilityService;
           import android.content.Intent;
-          import android.net.ConnectivityManager;
-          import android.net.LinkProperties;
-          import android.net.Network;
-          import android.net.NetworkCapabilities;
-          import android.net.VpnService;
-          import android.os.Build;
-          import android.os.ParcelFileDescriptor;
-          import android.system.OsConstants;
+          import android.net.Uri;
+          import android.os.SystemClock;
+          import android.provider.Browser;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.view.accessibility.AccessibilityNodeInfo;
+          import android.widget.Toast;
 
-          import java.io.FileInputStream;
-          import java.io.FileOutputStream;
-          import java.io.IOException;
-          import java.net.DatagramPacket;
-          import java.net.DatagramSocket;
-          import java.net.InetAddress;
-          import java.util.Arrays;
-          import java.util.concurrent.ExecutorService;
-          import java.util.concurrent.Executors;
+          import java.net.IDN;
+          import java.util.List;
+          import java.util.Locale;
 
-          /** Only the fake DNS address is routed into the tunnel; all other traffic bypasses it. */
-          public class DnsVpnService extends VpnService {
+          /** Reads the address bar of known browsers and leaves blocked pages. */
+          public class BlockService extends AccessibilityService {
               static volatile boolean running;
-              private ParcelFileDescriptor tun;
-              private final ExecutorService pool = Executors.newFixedThreadPool(16);
+              private long lastBlock;
+
+              private static final String[][] BARS = {
+                      {"com.android.chrome", "url_bar"},
+                      {"com.chrome.beta", "url_bar"},
+                      {"com.brave.browser", "url_bar"},
+                      {"com.microsoft.emmx", "url_bar"},
+                      {"com.vivaldi.browser", "url_bar"},
+                      {"com.kiwibrowser.browser", "url_bar"},
+                      {"com.sec.android.app.sbrowser", "location_bar_edit_text"},
+                      {"org.mozilla.firefox", "mozac_browser_toolbar_url_view"},
+                      {"com.opera.browser", "url_field"},
+                      {"com.opera.mini.native", "url_field"},
+                      {"com.duckduckgo.mobile.android", "omnibarTextInput"},
+              };
 
               @Override
-              public int onStartCommand(Intent intent, int flags, int startId) {
-                  startForeground(1, notification());
-                  if (tun != null) return START_STICKY;
+              protected void onServiceConnected() { running = true; }
+
+              @Override
+              public void onAccessibilityEvent(AccessibilityEvent event) {
+                  AccessibilityNodeInfo root = getRootInActiveWindow();
+                  if (root == null || root.getPackageName() == null) return;
+                  String pkg = root.getPackageName().toString();
+                  for (String[] bar : BARS) {
+                      if (!bar[0].equals(pkg)) continue;
+                      List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(pkg + ":id/" + bar[1]);
+                      for (AccessibilityNodeInfo node : nodes) {
+                          // A focused bar means the person is still typing.
+                          if (node.isFocused() || node.getText() == null) continue;
+                          String host = host(node.getText().toString());
+                          if (host != null && new Store(this).isBlocked(host)) leave(pkg);
+                      }
+                  }
+              }
+
+              private static String host(String text) {
+                  String s = text.trim().toLowerCase(Locale.ROOT);
+                  int i = s.indexOf("://");
+                  if (i >= 0) s = s.substring(i + 3);
+                  s = s.split("[/?#]", 2)[0].split(":", 2)[0];
+                  if (s.indexOf(' ') >= 0 || s.indexOf('.') < 0) return null;
                   try {
-                      Builder b = new Builder()
-                              .setSession("قفل لینک")
-                              .addAddress("10.111.0.1", 32)
-                              .addDnsServer("10.111.0.2")
-                              .addRoute("10.111.0.2", 32)
-                              .allowFamily(OsConstants.AF_INET6)
-                              .setMtu(8192)
-                              .setBlocking(true);
-                      if (Build.VERSION.SDK_INT >= 29) b.setMetered(false);
-                      tun = b.establish();
+                      return IDN.toASCII(s);
+                  } catch (IllegalArgumentException e) {
+                      return null;
+                  }
+              }
+
+              /** Sends the browser to a safe page so the blocked one is no longer shown. */
+              private void leave(String pkg) {
+                  long now = SystemClock.elapsedRealtime();
+                  if (now - lastBlock < 1500) return;
+                  lastBlock = now;
+                  Toast.makeText(this, "این سایت با قفل لینک مسدود است", Toast.LENGTH_LONG).show();
+                  try {
+                      startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com"))
+                              .setPackage(pkg)
+                              .putExtra(Browser.EXTRA_APPLICATION_ID, pkg)
+                              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                   } catch (Exception e) {
-                      tun = null;
-                  }
-                  if (tun == null) {
-                      stopSelf();
-                      return START_NOT_STICKY;
-                  }
-                  running = true;
-                  final ParcelFileDescriptor fd = tun;
-                  new Thread(new Runnable() { @Override public void run() { readLoop(fd); } }).start();
-                  return START_STICKY;
-              }
-
-              private Notification notification() {
-                  Notification.Builder n;
-                  if (Build.VERSION.SDK_INT >= 26) {
-                      getSystemService(NotificationManager.class).createNotificationChannel(
-                              new NotificationChannel("vpn", "قفل لینک", NotificationManager.IMPORTANCE_LOW));
-                      n = new Notification.Builder(this, "vpn");
-                  } else {
-                      n = new Notification.Builder(this);
-                  }
-                  return n.setContentTitle("قفل لینک فعال است")
-                          .setSmallIcon(android.R.drawable.ic_lock_lock).setOngoing(true).build();
-              }
-
-              private void readLoop(ParcelFileDescriptor fd) {
-                  Store store = new Store(this);
-                  byte[] buf = new byte[8192];
-                  try (FileInputStream in = new FileInputStream(fd.getFileDescriptor());
-                       FileOutputStream out = new FileOutputStream(fd.getFileDescriptor())) {
-                      while (running) {
-                          int n = in.read(buf);
-                          if (n < 0) break;
-                          if (n < 28 || (buf[0] >> 4) != 4 || buf[9] != 17) continue;
-                          int ip = (buf[0] & 15) * 4;
-                          if (ip < 20 || n < ip + 8 + 12 || u16(buf, ip + 2) != 53) continue;
-                          byte[] packet = Arrays.copyOf(buf, n);
-                          byte[] query = Arrays.copyOfRange(buf, ip + 8, n);
-                          int end = questionEnd(query);
-                          if (end < 0) continue;
-                          if (store.isBlocked(name(query))) {
-                              write(out, packet, ip, nxdomain(query, end));
-                          } else {
-                              pool.execute(new Runnable() { @Override public void run() { forward(out, packet, ip, query); } });
-                          }
-                      }
-                  } catch (IOException ignored) {
-                      // The tunnel was closed.
-                  }
-              }
-
-              private static int u16(byte[] b, int i) { return ((b[i] & 255) << 8) | (b[i + 1] & 255); }
-
-              private static void put16(byte[] b, int i, int v) {
-                  b[i] = (byte) (v >> 8);
-                  b[i + 1] = (byte) v;
-              }
-
-              private static int questionEnd(byte[] q) {
-                  if (u16(q, 4) != 1) return -1;
-                  int i = 12;
-                  while (i < q.length && q[i] != 0) {
-                      int len = q[i] & 255;
-                      if (len > 63) return -1;
-                      i += len + 1;
-                  }
-                  return i + 5 <= q.length ? i + 5 : -1;
-              }
-
-              private static String name(byte[] q) {
-                  StringBuilder s = new StringBuilder();
-                  for (int i = 12; q[i] != 0; i += (q[i] & 255) + 1) {
-                      if (s.length() > 0) s.append('.');
-                      for (int j = 1; j <= (q[i] & 255); j++) s.append((char) (q[i + j] & 255));
-                  }
-                  return s.toString();
-              }
-
-              private static byte[] nxdomain(byte[] query, int end) {
-                  byte[] r = Arrays.copyOf(query, end);
-                  r[2] = (byte) ((r[2] & 0x79) | 0x80);
-                  r[3] = (byte) 0x83;
-                  put16(r, 6, 0);
-                  put16(r, 8, 0);
-                  put16(r, 10, 0);
-                  return r;
-              }
-
-              private void forward(FileOutputStream out, byte[] packet, int ip, byte[] query) {
-                  try (DatagramSocket socket = new DatagramSocket()) {
-                      protect(socket);
-                      socket.setSoTimeout(5000);
-                      socket.connect(upstream(), 53);
-                      socket.send(new DatagramPacket(query, query.length));
-                      byte[] buf = new byte[4096];
-                      DatagramPacket reply = new DatagramPacket(buf, buf.length);
-                      socket.receive(reply);
-                      write(out, packet, ip, Arrays.copyOf(buf, reply.getLength()));
-                  } catch (Exception ignored) {
-                      // The client retries on its own.
-                  }
-              }
-
-              /** DNS server of the real network, with a public fallback. */
-              private InetAddress upstream() throws IOException {
-                  ConnectivityManager cm = getSystemService(ConnectivityManager.class);
-                  Network active = cm.getActiveNetwork();
-                  Network[] all = cm.getAllNetworks();
-                  for (int pass = 0; pass < 2; pass++) {
-                      for (Network net : all) {
-                          if (pass == 0 && !net.equals(active)) continue;
-                          NetworkCapabilities c = cm.getNetworkCapabilities(net);
-                          LinkProperties l = cm.getLinkProperties(net);
-                          if (c == null || l == null || c.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-                                  || !c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue;
-                          for (InetAddress a : l.getDnsServers()) {
-                              if (!a.isLinkLocalAddress()) return a;
-                          }
-                      }
-                  }
-                  return InetAddress.getByName("8.8.8.8");
-              }
-
-              /** Wraps a DNS answer in IPv4/UDP headers with the query's addresses swapped. */
-              private void write(FileOutputStream out, byte[] query, int ip, byte[] dns) {
-                  byte[] r = new byte[28 + dns.length];
-                  r[0] = 0x45;
-                  put16(r, 2, r.length);
-                  r[8] = 64;
-                  r[9] = 17;
-                  System.arraycopy(query, 16, r, 12, 4);
-                  System.arraycopy(query, 12, r, 16, 4);
-                  int sum = 0;
-                  for (int i = 0; i < 20; i += 2) sum += u16(r, i);
-                  while ((sum >> 16) != 0) sum = (sum & 0xffff) + (sum >> 16);
-                  put16(r, 10, ~sum);
-                  put16(r, 20, 53);
-                  put16(r, 22, u16(query, ip));
-                  put16(r, 24, 8 + dns.length);
-                  System.arraycopy(dns, 0, r, 28, dns.length);
-                  synchronized (this) {
-                      try {
-                          out.write(r);
-                      } catch (IOException ignored) {
-                      }
-                  }
-              }
-
-              private void close() {
-                  running = false;
-                  if (tun != null) {
-                      try {
-                          tun.close();
-                      } catch (IOException ignored) {
-                      }
-                      tun = null;
+                      performGlobalAction(GLOBAL_ACTION_HOME);
                   }
               }
 
               @Override
-              public void onRevoke() {
-                  close();
-                  stopSelf();
-              }
+              public void onInterrupt() { }
 
               @Override
               public void onDestroy() {
-                  close();
-                  pool.shutdownNow();
+                  running = false;
                   super.onDestroy();
               }
           }
@@ -397,7 +281,6 @@ jobs:
           import android.app.Activity;
           import android.app.AlertDialog;
           import android.content.Intent;
-          import android.net.VpnService;
           import android.os.Build;
           import android.os.Bundle;
           import android.provider.Settings;
@@ -417,15 +300,13 @@ jobs:
           public class MainActivity extends Activity {
               private Store store;
               private LinearLayout root;
+              private boolean waiting;
 
               @Override
               protected void onCreate(Bundle state) {
                   super.onCreate(state);
                   getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
                   store = new Store(this);
-                  if (Build.VERSION.SDK_INT >= 33) {
-                      requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 2);
-                  }
                   showMain();
               }
 
@@ -522,15 +403,17 @@ jobs:
 
               private void showMain() {
                   screen("قفل لینک");
-                  text(DnsVpnService.running ? "✅ مسدودسازی فعال است" : "⚠️ مسدودسازی خاموش است", 18);
-                  button("فعال‌سازی", this::startVpn);
+                  text(BlockService.running ? "✅ مسدودسازی فعال است" : "⚠️ مسدودسازی خاموش است", 18);
+                  button("فعال‌سازی در تنظیمات دسترس‌پذیری", () -> {
+                      waiting = true;
+                      startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                  });
                   EditText link = field("example.com", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
                   button("بلاک دائمی", () -> {
                       String domain = Store.toDomain(link.getText().toString());
                       if (domain == null) toast("نشانی معتبر نیست");
                       else showPasswordChoice(domain);
                   });
-                  button("تنظیمات VPN گوشی", () -> startActivity(new Intent(Settings.ACTION_VPN_SETTINGS)));
                   TreeSet<String> domains = new TreeSet<>(store.domains());
                   text("دامنه‌های بلاک‌شده (" + domains.size() + ")", 18);
                   for (String d : domains) text(d, 16).setTextDirection(View.TEXT_DIRECTION_LTR);
@@ -549,19 +432,11 @@ jobs:
                           .show();
               }
 
-              private void startVpn() {
-                  Intent consent = VpnService.prepare(this);
-                  if (consent != null) startActivityForResult(consent, 1);
-                  else onActivityResult(1, RESULT_OK, null);
-              }
-
               @Override
-              protected void onActivityResult(int request, int result, Intent data) {
-                  if (request != 1 || result != RESULT_OK) return;
-                  Intent service = new Intent(this, DnsVpnService.class);
-                  if (Build.VERSION.SDK_INT >= 26) startForegroundService(service);
-                  else startService(service);
-                  if (root != null) root.postDelayed(new Runnable() { @Override public void run() { showMain(); } }, 800);
+              protected void onResume() {
+                  super.onResume();
+                  // Refresh the status after returning from system settings.
+                  if (waiting) { waiting = false; showMain(); }
               }
           }
           LINKLOCK_EOF
