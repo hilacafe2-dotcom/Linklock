@@ -1,0 +1,20 @@
+name: Make signing key (run once)
+on: workflow_dispatch
+jobs:
+  key:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate key
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          [ ${#KEYSTORE_PASSWORD} -ge 12 ] || { echo "Set the KEYSTORE_PASSWORD secret (12+ characters)"; exit 1; }
+          mkdir key
+          keytool -genkeypair -storetype PKCS12 -keystore key/release.p12 -storepass:env KEYSTORE_PASSWORD \
+            -alias linklock -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=LinkLock"
+          base64 -w0 key/release.p12 > key/KEYSTORE_BASE64.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signing-key
+          path: key/
+          retention-days: 1
